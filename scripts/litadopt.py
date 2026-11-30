@@ -524,6 +524,12 @@ def cmd_adopt(a):
             adopted.append({"src": str(src), "dst": str(target / existing), "md5": it["md5"],
                             "format": it["format"], "cnki": it.get("cnki", {}),
                             "name": existing, "skipped": "duplicate_md5"})
+            # 补登记场景：文件已在库里，虽然不新建副本，也必须写 operations.jsonl，
+            # 否则 verify/report 查不到这批，用户以为"登记了"其实台账是空的。
+            log_op(sd, {"action": "adopted", "batch_id": batch, "session_id": plan.get("session_id"),
+                        "src": str(src), "dst": str(target / existing), "md5": it["md5"],
+                        "size": it["size"], "name": existing,
+                        "skipped": "duplicate_md5"})
             src_map[str(src)] = existing
             continue
         tmp = staging / src.name
