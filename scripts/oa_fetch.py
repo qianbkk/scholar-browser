@@ -488,6 +488,11 @@ def meta_record(doi, email=None):
     if d2:
         rec["sources"]["openalex"] = "ok"
         R["title"] = R["title"] or (d2.get("title") or "")
+        if not R["authors"]:
+            for a in (d2.get("authorships") or []):
+                nm = (a.get("author") or {}).get("display_name") or ""
+                if nm:
+                    R["authors"].append(nm)
         R["year"] = R["year"] or d2.get("publication_year")
         R["type"] = R["type"] or (d2.get("type") or "")
         R["cited_by"] = d2.get("cited_by_count")
