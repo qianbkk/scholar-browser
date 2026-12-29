@@ -20,6 +20,7 @@
 
 import argparse
 import hashlib
+import html as html_lib
 import json
 import os
 import re
@@ -30,81 +31,24 @@ import urllib.parse
 import urllib.request
 
 import _config  # 同目录内部模块：配置分层解析（项目 > 用户 > 内置）
+import _net     # 同目录内部模块：公共网络/直连/代理/DOI/配置工具
 
 PDF_MAGIC = b"%PDF-"
 # 未下完的临时后缀：命中即判 partial，不做完整性校验
 PARTIAL_SUFFIX = (".part", ".partial", ".crdownload", ".download", ".tmp")
-UA_TMPL = "scholar-browser/3.0 (academic OA fetch; contact: {email})"
-DEFAULT_UA = "scholar-browser/3.0 (academic OA fetch)"
+UA_TMPL = "scholar-browser/3.9 (academic OA fetch; contact: {email})"
+DEFAULT_UA = "scholar-browser/3.9 (academic OA fetch)"
 
-# 代理策略（默认直连）：
-#   ""            = 强制直连（**默认**，不读环境变量，避免被系统代理悄悄改出口 IP）
-#   "http://..."  = 显式代理
-#   None          = 跟随环境变量 HTTPS_PROXY/HTTP_PROXY（仅在用户显式要求时）
-PROXY = ""
-# 直连失败（网络层）时是否自动降级到环境变量里的代理，且只降一级、只重试一次。
-AUTO_PROXY = False
-_PROXY_FALLBACK_NOTE = []
-
-
-def env_proxy():
-    for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
-        v = os.environ.get(k)
-        if v:
-            return v
-    return ""
-
-
-def set_proxy(value, auto=False):
-    """value: '' 直连 / None 跟随环境变量 / 'http://host:port' 显式代理。auto=直连失败降级。"""
-    global PROXY, AUTO_PROXY
-    PROXY = value
-    AUTO_PROXY = bool(auto)
-
-
-def proxy_notes():
-    return list(_PROXY_FALLBACK_NOTE)
-
-
-def _open(req, timeout):
-    """统一出口：默认直连；开启 auto 时仅在网络层失败后降级环境代理一次。
-
-    HTTPError（403/404/429…）是业务结果，**不降级**——那是平台在回答，不是网络不通。
-    """
-    global _PROXY_FALLBACK_NOTE
-
-    def direct():
-        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout)
-
-    def via(px):
-        return urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": px, "https": px})).open(req, timeout=timeout)
-
-    if AUTO_PROXY and PROXY == "":
-        try:
-            return direct()
-        except urllib.error.HTTPError:
-            raise
-        except Exception as e:
-            px = env_proxy()
-            if not px:
-                raise
-            note = "direct_failed(%s)→env_proxy %s" % (type(e).__name__, px)
-            _PROXY_FALLBACK_NOTE.append(note)
-            sys.stderr.write("[proxy] %s\n" % note)
-            return via(px)
-
-    if PROXY is None:
-        return urllib.request.urlopen(req, timeout=timeout)
-    if PROXY == "":
-        return direct()
-    return via(PROXY)
-
-
-def jout(obj, code=0):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
-    return code
+env_proxy = _net.env_proxy
+set_proxy = _net.set_proxy
+proxy_notes = _net.proxy_notes
+_open = _net.open_url
+jout = _net.jout
+norm_doi = _net.norm_doi
+SKILL_DIR = _net.SKILL_DIR
+resolve_email = _net.resolve_email
+_mask_mail = _net.mask_mail
+_key_status = _net.key_status
 
 
 def _top_reason(reasons):
@@ -343,13 +287,6 @@ def _get_text(url, email=None, timeout=25):
         return None, "http_%d" % e.code
     except Exception as e:
         return None, "network_error:%s" % type(e).__name__
-
-
-def norm_doi(s):
-    s = (s or "").strip()
-    s = re.sub(r"^https?://(dx\.)?doi\.org/", "", s, flags=re.I)
-    s = re.sub(r"^doi:\s*", "", s, flags=re.I)
-    return s.strip()
 
 
 def resolve_candidates(doi, email=None, use_cache=None, quiet=False):
@@ -698,6 +635,118 @@ def meta_markdown(rec):
     return "\n".join(out)
 
 
+def _has_cjk(s):
+    return bool(re.search(r"[\u4e00-\u9fff]", s or ""))
+
+
+def _cite_type_code(doc_type):
+    t = (doc_type or "").lower()
+    if "proceedings" in t or "conference" in t:
+        return "C"
+    if "dissertation" in t or "thesis" in t:
+        return "D"
+    if "book" in t or "monograph" in t:
+        return "M"
+    if "preprint" in t or "posted-content" in t:
+        return "EB/OL"
+    return "J"
+
+
+def format_gbt7714(rec):
+    """把 meta_record 输出格式化为 GB/T 7714-2015 参考文献条目。"""
+    R = rec.get("record") or {}
+    authors = [a.strip() for a in (R.get("authors") or []) if a and a.strip()]
+    is_zh = _has_cjk(R.get("title") or "") or _has_cjk(R.get("venue") or "")
+    if not authors:
+        au_str = "佚名" if is_zh else "Unknown"
+    elif len(authors) > 3:
+        au_str = ", ".join(authors[:3]) + (", 等" if is_zh else ", et al")
+    else:
+        au_str = ", ".join(authors)
+    title = (R.get("title") or "(题名缺失)").strip().rstrip(".")
+    code = _cite_type_code(R.get("type"))
+    venue = (R.get("venue") or "").strip()
+    year = str(R.get("year") or "").strip()
+    vol = (R.get("volume") or "").strip()
+    iss = (R.get("issue") or "").strip()
+    pages = (R.get("pages") or "").strip()
+
+    pub = []
+    if venue:
+        pub.append(venue)
+    if year:
+        pub.append(year)
+    vi = ""
+    if vol and iss:
+        vi = "%s(%s)" % (vol, iss)
+    elif vol:
+        vi = vol
+    elif iss:
+        vi = "(%s)" % iss
+    if vi and pages:
+        pub.append("%s: %s" % (vi, pages))
+    elif vi:
+        pub.append(vi)
+    elif pages:
+        pub.append(pages)
+    tail = ", ".join(pub)
+    doi = (rec.get("doi") or "").strip()
+    parts = ["%s. %s[%s]." % (au_str, title, code)]
+    if tail:
+        parts.append(tail + ".")
+    if doi:
+        parts.append("DOI:%s." % doi)
+    return " ".join(parts)
+
+
+def format_bibtex(rec):
+    """把 meta_record 输出格式化为标准 BibTeX 条目。"""
+    R = rec.get("record") or {}
+    t = (R.get("type") or "").lower()
+    if "proceedings" in t or "conference" in t:
+        etype = "inproceedings"
+    elif "dissertation" in t or "thesis" in t:
+        etype = "phdthesis"
+    elif "book" in t or "monograph" in t:
+        etype = "book"
+    else:
+        etype = "article"
+
+    authors = [a.strip() for a in (R.get("authors") or []) if a and a.strip()]
+    first_au = authors[0] if authors else "unknown"
+    au_slug = re.sub(r"[^a-z0-9]+", "", first_au.split()[-1].lower()) or "ref"
+    yr = str(R.get("year") or "nd")
+    ttl_words = re.findall(r"[A-Za-z0-9]{3,}", R.get("title") or "")
+    w_slug = ttl_words[0].lower() if ttl_words else "paper"
+    key = "%s%s%s" % (au_slug, yr, w_slug)
+
+    fields = []
+    if R.get("title"):
+        fields.append(("title", "{%s}" % R["title"].replace("{", "").replace("}", "")))
+    if authors:
+        fields.append(("author", " and ".join(authors)))
+    if R.get("venue"):
+        fields.append(("booktitle" if etype == "inproceedings" else "journal", R["venue"]))
+    if R.get("year"):
+        fields.append(("year", str(R["year"])))
+    if R.get("volume"):
+        fields.append(("volume", str(R["volume"])))
+    if R.get("issue"):
+        fields.append(("number", str(R["issue"])))
+    if R.get("pages"):
+        fields.append(("pages", str(R["pages"])))
+    if rec.get("doi"):
+        fields.append(("doi", rec["doi"]))
+        fields.append(("url", "https://doi.org/%s" % rec["doi"]))
+
+    lines = ["@%s{%s," % (etype, key)]
+    for i, (k, v) in enumerate(fields):
+        comma = "," if i < len(fields) - 1 else ""
+        lines.append("  %s = {%s}%s" % (k, v, comma))
+    lines.append("}")
+    return "\n".join(lines)
+
+
 def crossref_search(query, from_year=None, limit=25, email=None, sort="relevance"):
     """OpenAlex 不可用时的兜底检索（Crossref 免费、不需 key，但无 OA 字段）。
 
@@ -717,6 +766,9 @@ def crossref_search(query, from_year=None, limit=25, email=None, sort="relevance
     if sort == "cited":
         params["sort"] = "is-referenced-by-count"
         params["order"] = "desc"
+    elif sort == "recent":
+        params["sort"] = "published"
+        params["order"] = "desc"
     if email:
         params["mailto"] = email
     url = "https://api.crossref.org/works?" + urllib.parse.urlencode(params)
@@ -732,6 +784,10 @@ def crossref_search(query, from_year=None, limit=25, email=None, sort="relevance
         ttl = (w.get("title") or [""])[0] if isinstance(w.get("title"), list) else (w.get("title") or "")
         cj = w.get("container-title") or []
         yr = ((w.get("issued") or {}).get("date-parts") or [[None]])[0][0]
+        aus = [
+            " ".join(x for x in (a.get("given"), a.get("family")) if x) or (a.get("name") or "")
+            for a in (w.get("author") or [])
+        ][:6]
         out["items"].append({
             "title": (ttl or "").strip(),
             "year": yr,
@@ -741,19 +797,103 @@ def crossref_search(query, from_year=None, limit=25, email=None, sort="relevance
             "is_oa": None,
             "oa_status": "",
             "type": w.get("type") or "",
+            "authors": [a for a in aus if a],
             "oa_url": "",
             "id": "",
         })
     return out
 
 
-def search_works(query, from_year=None, limit=25, email=None, sort="relevance", field="all"):
-    """L1 发现：按关键词检索 OpenAlex，返回结构化候选列表（不下载、不解析全文）。
+def epmc_search(query, from_year=None, limit=25, email=None, sort="relevance"):
+    """Europe PMC 免费开放检索（无需 API Key，自带 PMCID 与 OA 标记）。"""
+    q = query
+    if from_year:
+        q = "(%s) AND (FIRST_PDATE:[%d-01-01 TO 2099-12-31])" % (q, int(from_year))
+    if sort == "cited":
+        q += " sort_cited:y"
+    elif sort == "recent":
+        q += " sort_date:y"
+    params = {
+        "query": q,
+        "format": "json",
+        "resultType": "lite",
+        "pageSize": max(1, min(int(limit), 50)),
+    }
+    url = "https://www.ebi.ac.uk/europepmc/webservices/rest/search?" + urllib.parse.urlencode(params)
+    d, err = _get_json(url, email)
+    out = {"query": query, "from_year": from_year, "sort": sort, "field": "epmc",
+           "source": "epmc", "total": 0, "items": [], "error": None}
+    if not d:
+        out["error"] = err
+        return out
+    out["total"] = int(d.get("hitCount") or 0)
+    for w in (d.get("resultList") or {}).get("result") or []:
+        yr_raw = w.get("pubYear")
+        yr = int(yr_raw) if str(yr_raw or "").isdigit() else None
+        aus = [a.strip() for a in (w.get("authorString") or "").rstrip(".").split(",") if a.strip()][:6]
+        out["items"].append({
+            "title": _strip_jats(html_lib.unescape(w.get("title") or "")).rstrip("."),
+            "year": yr,
+            "venue": w.get("journalTitle") or "",
+            "doi": (w.get("doi") or "").lower(),
+            "pmid": w.get("pmid") or "",
+            "pmcid": w.get("pmcid") or "",
+            "cited_by": w.get("citedByCount"),
+            "is_oa": (w.get("isOpenAccess") == "Y") or bool(w.get("pmcid")),
+            "oa_status": "pmc" if w.get("pmcid") else ("oa" if w.get("isOpenAccess") == "Y" else ""),
+            "type": w.get("pubType") or "",
+            "authors": aus,
+        })
+    return out
 
-    field=title_abstract 时可避开一词多义的噪音（例如 "coupling" 在爆破工程里
-    指"不耦合装药"，会把岩石爆破论文混进来）。
-    OpenAlex 额度耗尽（429）时自动降级到 Crossref，并在 `fallback` 字段标注。
-    """
+
+def merge_dual_results(cited_items, recent_items, limit=25):
+    """合并「高被引」与「最新发表」双路结果并按 DOI/题名去重，标注 rank_bucket。"""
+    merged = []
+    by_key = {}
+
+    def key_of(it):
+        d = norm_doi(it.get("doi") or "").lower()
+        if d:
+            return "doi:" + d
+        t = re.sub(r"\W+", "", (it.get("title") or "").lower())
+        return ("t:" + t[:80]) if t else None
+
+    for bucket, lst in (("cited", cited_items or []), ("recent", recent_items or [])):
+        for it in lst:
+            k = key_of(it)
+            if k and k in by_key:
+                if by_key[k]["rank_bucket"] != bucket:
+                    by_key[k]["rank_bucket"] = "both"
+                continue
+            row = dict(it)
+            row["rank_bucket"] = bucket
+            if k:
+                by_key[k] = row
+            merged.append(row)
+
+    both = [r for r in merged if r["rank_bucket"] == "both"]
+    c_only = [r for r in merged if r["rank_bucket"] == "cited"]
+    r_only = [r for r in merged if r["rank_bucket"] == "recent"]
+    out = list(both)
+    ci = ri = 0
+    while len(out) < int(limit) and (ci < len(c_only) or ri < len(r_only)):
+        if ci < len(c_only):
+            out.append(c_only[ci])
+            ci += 1
+        if len(out) < int(limit) and ri < len(r_only):
+            out.append(r_only[ri])
+            ri += 1
+    return out[:int(limit)]
+
+
+def _search_single(query, from_year=None, limit=25, email=None, sort="relevance", field="all", source="auto"):
+    """单路排序检索：支持 openalex / crossref / epmc，auto 时自动三级回退。"""
+    if source == "crossref":
+        return crossref_search(query, from_year, limit, email, sort)
+    if source == "epmc":
+        return epmc_search(query, from_year, limit, email, sort)
+
     params = {"per-page": max(1, min(int(limit), 50))}
     filt = []
     if field == "title_abstract":
@@ -768,6 +908,8 @@ def search_works(query, from_year=None, limit=25, email=None, sort="relevance", 
         params["filter"] = ",".join(filt)
     if sort == "cited":
         params["sort"] = "cited_by_count:desc"
+    elif sort == "recent":
+        params["sort"] = "publication_date:desc"
     if email:
         params["mailto"] = email
     oa_key = os.environ.get("SCHOLAR_OPENALEX_KEY")
@@ -780,16 +922,24 @@ def search_works(query, from_year=None, limit=25, email=None, sort="relevance", 
         "from_year": from_year,
         "sort": sort,
         "field": field,
+        "source": "openalex",
         "total": 0,
         "items": [],
         "error": None,
     }
     if not d:
-        # OpenAlex 不可用（无 key 的 IP 日额度耗尽 / 429 / 网络）→ 降级 Crossref
+        if source == "openalex":
+            out["error"] = err
+            return out
         sys.stderr.write("[fallback] openalex unavailable (%s) -> crossref\n" % err)
         fb = crossref_search(query, from_year, limit, email, sort)
-        fb["fallback_from"] = "openalex:%s" % err
-        return fb
+        if fb["items"] or not fb.get("error"):
+            fb["fallback_from"] = "openalex:%s" % err
+            return fb
+        sys.stderr.write("[fallback] crossref unavailable (%s) -> epmc\n" % fb.get("error"))
+        fb2 = epmc_search(query, from_year, limit, email, sort)
+        fb2["fallback_from"] = "openalex:%s;crossref:%s" % (err, fb.get("error"))
+        return fb2
     out["total"] = (d.get("meta") or {}).get("count", 0)
     for w in d.get("results") or []:
         o = w.get("open_access") or {}
@@ -814,13 +964,42 @@ def search_works(query, from_year=None, limit=25, email=None, sort="relevance", 
     return out
 
 
+def search_works(query, from_year=None, limit=25, email=None, sort="relevance", field="all", source="auto"):
+    """L1 发现：支持单路检索或 dual（高被引 + 最新发表双路合并去重）。"""
+    if sort != "dual":
+        return _search_single(query, from_year, limit, email, sort, field, source)
+    n = max(2, min(int(limit), 50))
+    half = max(1, (n + 1) // 2)
+    r_cited = _search_single(query, from_year, half, email, "cited", field, source)
+    time.sleep(0.5)
+    r_recent = _search_single(query, from_year, n - half + 5, email, "recent", field, source)
+    items = merge_dual_results(r_cited.get("items"), r_recent.get("items"), limit=n)
+    return {
+        "query": query,
+        "from_year": from_year,
+        "sort": "dual",
+        "field": field,
+        "source": r_cited.get("source") or r_recent.get("source") or source,
+        "total": max(r_cited.get("total") or 0, r_recent.get("total") or 0),
+        "items": items,
+        "error": r_cited.get("error") if not items else None,
+        "dual_counts": {
+            "cited_fetched": len(r_cited.get("items") or []),
+            "recent_fetched": len(r_recent.get("items") or []),
+            "merged": len(items),
+        },
+    }
+
+
 def search_markdown(res, top=12):
+    sort_label = {"cited": "被引", "recent": "最新", "dual": "双路(被引+最新)"}.get(res.get("sort"), "相关度")
     lines = [
-        "查询：%s ｜ 起始年 %s ｜ %s 排序 ｜ 命中 %d 条"
+        "查询：%s ｜ 源 %s ｜ 起始年 %s ｜ %s 排序 ｜ 命中 %d 条"
         % (
             res["query"],
+            res.get("source") or "openalex",
             res.get("from_year") or "不限",
-            "被引" if res.get("sort") == "cited" else "相关度",
+            sort_label,
             res.get("total", 0),
         )
     ]
@@ -828,7 +1007,8 @@ def search_markdown(res, top=12):
         lines.append("错误：%s" % res["error"])
         return "\n".join(lines)
     for i, it in enumerate(res["items"][:top], 1):
-        lines.append("%2d. [%s] %s" % (i, it["year"] or "----", it["title"] or "(无题名)"))
+        bkt = (" [%s]" % it["rank_bucket"]) if it.get("rank_bucket") else ""
+        lines.append("%2d. [%s]%s %s" % (i, it["year"] or "----", bkt, it["title"] or "(无题名)"))
         lines.append(
             "    %s ｜被引 %s ｜%s ｜doi:%s"
             % ((it["venue"] or "?")[:44], it["cited_by"], "OA" if it["is_oa"] else "非OA", it["doi"] or "-")
@@ -1070,35 +1250,6 @@ def make_checklist(items, title="待下载清单", email=None):
     return "\n".join(L) + "\n"
 
 
-SKILL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def resolve_email(cli_value):
-    """邮箱来源：--email > SCHOLAR_EMAIL > config.json（项目 > 用户 > 无）。"""
-    if cli_value:
-        return cli_value, "cli"
-    env = (os.environ.get("SCHOLAR_EMAIL") or "").strip()
-    if env:
-        return env, "env"
-    path, src = _config.find("config.json", SKILL_DIR)
-    if path:
-        try:
-            with open(path, encoding="utf-8") as f:
-                v = (json.load(f) or {}).get("email")
-            if isinstance(v, str) and "@" in v:
-                return v.strip(), "config(%s)" % src
-        except Exception:
-            pass
-    return None, "none"
-
-
-def _mask_mail(m):
-    if not m or "@" not in m:
-        return m
-    u, d = m.split("@", 1)
-    return (u[:1] + "***@" + d) if u else "***@" + d
-
-
 def _map_count(path):
     try:
         with open(path, encoding="utf-8") as f:
@@ -1144,6 +1295,11 @@ def build_config_report(email, email_src, a):
         "items": items,
         "journal_map": {"builtin": builtin, "extra": extra, "merged": builtin + extra},
         "email": {"value": _mask_mail(email), "source": email_src},
+        "api_keys": {
+            "openalex": _key_status("SCHOLAR_OPENALEX_KEY", "openalex_api_key"),
+            "elsevier": _key_status("ELSEVIER_API_KEY", "elsevier_api_key"),
+            "elsevier_insttoken": _key_status("ELSEVIER_INST_TOKEN", "elsevier_inst_token"),
+        },
         "proxy": pmode,
         "hint": _config.hint_legacy(jm["source"], jm["path"] or ""),
     }
@@ -1161,21 +1317,16 @@ def main():
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    def add_net(sp):
-        sp.add_argument("--email", help="真实邮箱（Unpaywall 必需、Crossref polite pool 建议）；缺省依次读 SCHOLAR_EMAIL、config.json")
-        sp.add_argument("--proxy", help="显式代理，如 http://127.0.0.1:<端口>（默认直连，不用代理）")
-        sp.add_argument("--no-proxy", action="store_true", help="强制直连（默认即直连，保留兼容）")
-        sp.add_argument(
-            "--auto-proxy",
-            action="store_true",
-            help="直连网络失败时自动降级到环境变量里的代理，只降一级、只重试一次（用于直连不可达的境外站点）",
-        )
+    add_net = _net.add_net_args
 
-    s = sub.add_parser("search", help="按关键词检索文献候选（L1 发现，OpenAlex）")
+    s = sub.add_parser("search", help="按关键词检索文献候选（L1 发现：OpenAlex / Crossref / Europe PMC）")
     s.add_argument("--query", required=True)
     s.add_argument("--from-year", type=int, help="只取该年及以后（近年文献必用）")
     s.add_argument("--limit", type=int, default=25, help="返回条数，上限 50")
-    s.add_argument("--sort", choices=("relevance", "cited"), default="relevance")
+    s.add_argument("--sort", choices=("relevance", "cited", "recent", "dual"), default="relevance",
+                   help="排序：relevance / cited / recent / dual（高被引+最新双路合并去重）")
+    s.add_argument("--source", choices=("auto", "openalex", "crossref", "epmc"), default="auto",
+                   help="检索源：auto（OpenAlex→Crossref→Europe PMC 自动降级）或显式指定")
     s.add_argument(
         "--field",
         choices=("all", "title_abstract", "title"),
@@ -1193,9 +1344,16 @@ def main():
     s.add_argument("--out", help="把完整结果写成 JSON 文件")
     add_net(s)
 
-    s = sub.add_parser("meta", help="只取题录/摘要/链接，不下全文（下载不了时用它兜底）")
+    s = sub.add_parser("meta", help="只取题录/摘要/链接/规范引用，不下全文（下载不了时用它兜底）")
     s.add_argument("--doi", required=True)
-    s.add_argument("--format", choices=("json", "md"), default="json")
+    s.add_argument("--format", choices=("json", "md", "bibtex", "gbt7714"), default="json")
+    add_net(s)
+
+    s = sub.add_parser("cite-export", help="批量导出 DOI 清单的规范引用（GB/T 7714 / BibTeX / JSON）")
+    s.add_argument("--list", required=True, help="DOI 清单（.json 或每行 DOI 的文本）")
+    s.add_argument("--format", choices=("gbt7714", "bibtex", "json"), default="gbt7714")
+    s.add_argument("--out", help="写入目标文件；省略时打印到 stdout")
+    s.add_argument("--interval", type=float, default=0.4, help="条目间隔秒，默认 0.4")
     add_net(s)
 
     s = sub.add_parser("resolve", help="解析 OA 候选，不下载")
@@ -1227,24 +1385,19 @@ def main():
     s.add_argument("--list", required=True)
     s.add_argument("--out", required=True, help="输出 Markdown 路径")
     s.add_argument("--title", default="待下载清单")
+    add_net(s)
 
     sub.add_parser("config", help="打印各项配置的实际来源（诊断用，不改任何文件）")
 
     a = p.parse_args()
     email, email_src = resolve_email(getattr(a, "email", None))
-    # 默认直连；显式 --proxy 用代理；--auto-proxy 先直连、网络层失败再降级环境代理
-    if getattr(a, "proxy", None):
-        set_proxy(a.proxy)
-    elif getattr(a, "auto_proxy", False):
-        set_proxy("", auto=True)
-    else:
-        set_proxy("")  # 默认直连（含 --no-proxy）
+    _net.apply_net_args(a)
 
     if a.cmd == "config":
         return jout(build_config_report(email, email_src, a), 0)
 
     if a.cmd == "search":
-        res = search_works(a.query, a.from_year, a.limit, email, a.sort, a.field)
+        res = search_works(a.query, a.from_year, a.limit, email, a.sort, a.field, a.source)
         if a.out:
             os.makedirs(os.path.dirname(os.path.abspath(a.out)) or ".", exist_ok=True)
             with open(a.out, "w", encoding="utf-8") as f:
@@ -1283,7 +1436,38 @@ def main():
         if a.format == "md":
             sys.stdout.write(meta_markdown(rec) + "\n")
             return 0 if rec["ok"] else 3
+        if a.format == "bibtex":
+            sys.stdout.write(format_bibtex(rec) + "\n")
+            return 0 if rec["ok"] else 3
+        if a.format == "gbt7714":
+            sys.stdout.write(format_gbt7714(rec) + "\n")
+            return 0 if rec["ok"] else 3
         return jout(rec, 0 if rec["ok"] else 3)
+
+    if a.cmd == "cite-export":
+        items = read_doi_list(a.list)
+        if not items:
+            return jout({"ok": False, "error": "empty_list", "list": a.list}, 2)
+        recs = []
+        for idx, it in enumerate(items):
+            if idx and a.interval > 0:
+                time.sleep(a.interval)
+            recs.append(meta_record(it["doi"], email))
+        if a.format == "json":
+            rendered = json.dumps(recs, ensure_ascii=False, indent=1) + "\n"
+        elif a.format == "bibtex":
+            rendered = "\n\n".join(format_bibtex(r) for r in recs) + "\n"
+        else:
+            rendered = "\n".join("[%d] %s" % (i, format_gbt7714(r)) for i, r in enumerate(recs, 1)) + "\n"
+        if a.out:
+            os.makedirs(os.path.dirname(os.path.abspath(a.out)) or ".", exist_ok=True)
+            with open(a.out, "w", encoding="utf-8") as f:
+                f.write(rendered)
+            ok_n = sum(1 for r in recs if r.get("ok"))
+            return jout({"ok": ok_n == len(recs), "count": len(recs), "resolved": ok_n,
+                         "format": a.format, "out": a.out}, 0 if ok_n else 3)
+        sys.stdout.write(rendered)
+        return 0 if any(r.get("ok") for r in recs) else 3
 
     if a.cmd == "check":
         rec = check_file(a.file)

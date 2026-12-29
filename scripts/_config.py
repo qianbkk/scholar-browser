@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 
 WORKDIR_NAME = ".scholar-browser"
+PROJECT_MARKERS = (".git", ".agents", ".agent", ".gemini", ".claude", ".codex", ".workbuddy")
 LEGACY_TRIAGE = "references/triage.local.md"          # 旧位置，仅兼容
 LEGACY_JSON_TPL = "scripts/%s.local.json"             # 旧位置，仅兼容
 
@@ -35,7 +36,7 @@ def user_dir():
 
 
 def project_dir(start=None, exclude=None):
-    """向上找项目根：优先已存在的 .scholar-browser；否则以 .git / .workbuddy 为界。
+    """向上找项目根：优先已存在的 .scholar-browser；否则以常见仓库/Agent 目录为界。
 
     exclude：要跳过的目录（传 skill_dir）——技能自己也是 git 仓库，
     不跳过的话在技能目录里跑脚本会把自己的 .git 误判成项目根。
@@ -49,7 +50,7 @@ def project_dir(start=None, exclude=None):
             continue
         if (cand / WORKDIR_NAME).is_dir():
             return cand / WORKDIR_NAME
-        if (cand / ".git").exists() or (cand / ".workbuddy").is_dir():
+        if any((cand / m).exists() for m in PROJECT_MARKERS):
             return cand / WORKDIR_NAME
     return None
 

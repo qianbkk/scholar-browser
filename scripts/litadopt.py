@@ -77,32 +77,83 @@ def md5sum(path, limit=None):
     return h.hexdigest()
 
 
+def _chromium_user_data_roots():
+    """跨平台枚举常见 Chromium 系浏览器配置根目录（Edge / Chrome / Chromium / Brave）。"""
+    roots = []
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA", "")
+        if local:
+            base = Path(local)
+            roots = [
+                ("edge", base / "Microsoft" / "Edge" / "User Data"),
+                ("chrome", base / "Google" / "Chrome" / "User Data"),
+                ("chromium", base / "Chromium" / "User Data"),
+                ("brave", base / "BraveSoftware" / "Brave-Browser" / "User Data"),
+            ]
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+        roots = [
+            ("chrome", base / "Google" / "Chrome"),
+            ("edge", base / "Microsoft Edge"),
+            ("chromium", base / "Chromium"),
+            ("brave", base / "BraveSoftware" / "Brave-Browser"),
+        ]
+    else:
+        cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+        roots = [
+            ("chrome", cfg / "google-chrome"),
+            ("edge", cfg / "microsoft-edge"),
+            ("chromium", cfg / "chromium"),
+            ("brave", cfg / "BraveSoftware" / "Brave-Browser"),
+        ]
+    return roots
+
+
+def _xdg_download_dir():
+    """Linux/Unix 下解析 XDG user-dirs.dirs 中的 XDG_DOWNLOAD_DIR。"""
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+    fp = cfg / "user-dirs.dirs"
+    if not fp.is_file():
+        return None
+    try:
+        for line in fp.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = re.match(r'^\s*XDG_DOWNLOAD_DIR\s*=\s*"?([^"\r\n]+)"?\s*$', line)
+            if m:
+                raw = m.group(1).replace("$HOME", str(Path.home()))
+                p = Path(os.path.expandvars(os.path.expanduser(raw)))
+                if p.is_dir():
+                    return p
+    except OSError:
+        pass
+    return None
+
+
 def resolve_root(explicit=None):
-    """解析浏览器下载目录。禁止硬编码 C:\\Users\\<user>\\Downloads。"""
+    """解析浏览器下载目录。禁止硬编码默认 Downloads 路径。"""
     if explicit:
         p = Path(explicit)
         return p, "cli"
-    local = os.environ.get("LOCALAPPDATA", "")
-    # 0) Edge 组策略 DownloadDirectory
+    # 0) Windows Edge / Chrome 组策略 DownloadDirectory
     try:
         import winreg
-        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-            try:
-                k = winreg.OpenKey(hive, r"SOFTWARE\Policies\Microsoft\Edge")
-                v, _ = winreg.QueryValueEx(k, "DownloadDirectory")
-                k.Close()
-                if v:
-                    p = Path(os.path.expandvars(v))
-                    if p.is_dir():
-                        return p, "policy:DownloadDirectory"
-            except FileNotFoundError:
-                continue
+        for label, subkey in (("edge", r"SOFTWARE\Policies\Microsoft\Edge"),
+                              ("chrome", r"SOFTWARE\Policies\Google\Chrome")):
+            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    k = winreg.OpenKey(hive, subkey)
+                    v, _ = winreg.QueryValueEx(k, "DownloadDirectory")
+                    k.Close()
+                    if v:
+                        p = Path(os.path.expandvars(v))
+                        if p.is_dir():
+                            return p, "policy:%s:DownloadDirectory" % label
+                except FileNotFoundError:
+                    continue
     except Exception:
         pass
-    # 1) Edge / Chrome Preferences 显式配置
-    for rel in ("Microsoft/Edge/User Data/Default/Preferences",
-                "Google/Chrome/User Data/Default/Preferences"):
-        fp = Path(local) / rel
+    # 1) Edge / Chrome / Chromium Preferences 显式配置（跨平台）
+    for label, ud in _chromium_user_data_roots():
+        fp = ud / "Default" / "Preferences"
         try:
             with open(fp, "r", encoding="utf-8", errors="ignore") as f:
                 cfg = json.load(f)
@@ -110,9 +161,9 @@ def resolve_root(explicit=None):
                         ("savefile", "default_directory")):
                 v = cfg.get(key[0], {}).get(key[1]) if isinstance(cfg.get(key[0]), dict) else None
                 if v:
-                    p = Path(os.path.expandvars(v))
+                    p = Path(os.path.expandvars(os.path.expanduser(v)))
                     if p.is_dir():
-                        return p, "preferences:" + ".".join(key)
+                        return p, "preferences:%s:%s" % (label, ".".join(key))
         except (OSError, ValueError, AttributeError):
             pass
     # 2) Windows 已知文件夹（本机实证来源）
@@ -132,28 +183,61 @@ def resolve_root(explicit=None):
         key.Close()
     except Exception:
         pass
+    # 3) Linux/Unix XDG 下载目录
+    if sys.platform != "win32":
+        xdg = _xdg_download_dir()
+        if xdg is not None:
+            return xdg, "xdg:XDG_DOWNLOAD_DIR"
     return Path.home() / "Downloads", "fallback"
 
 
-def history_index():
-    """Edge History 辅助佐证；读不到就返回 None，不作为唯一事实源。"""
-    local = os.environ.get("LOCALAPPDATA", "")
-    fp = Path(local) / "Microsoft/Edge/User Data/Default/History"
-    if not fp.exists():
-        return None
+def _candidate_history_dbs():
+    """收集本机存在的 Chromium 系浏览器 History 数据库（Default 与 Profile *）。"""
+    dbs = []
+    for _, ud in _chromium_user_data_roots():
+        if not ud.is_dir():
+            continue
+        profiles = [ud / "Default"]
+        try:
+            profiles.extend(sorted(p for p in ud.glob("Profile *") if p.is_dir()))
+        except OSError:
+            pass
+        for prof in profiles:
+            fp = prof / "History"
+            if fp.is_file():
+                dbs.append(fp)
+    return dbs
+
+
+def _read_history_db(fp, idx):
+    """以只读 immutable 模式读取单个 Chromium History SQLite，合并写入 idx。"""
     try:
-        con = sqlite3.connect("file:%s?mode=ro&immutable=1" % fp.as_posix(), uri=True)
-        rows = con.execute("SELECT target_path, state, received_bytes, total_bytes FROM downloads").fetchall()
+        con = sqlite3.connect("file:%s?mode=ro&immutable=1" % Path(fp).as_posix(), uri=True)
+        rows = con.execute(
+            "SELECT target_path, state, received_bytes, total_bytes FROM downloads"
+        ).fetchall()
         con.close()
-        idx = {}
         for target, state, received, total in rows:
             if not target:
                 continue
             name = Path(target).name
             idx.setdefault(name, []).append(bool(state == 1 and received == total and total > 0))
-        return idx
+        return True
     except Exception:
+        return False
+
+
+def history_index(paths=None):
+    """浏览器 History（Edge/Chrome/Chromium/Brave）辅助佐证；全不可读返回 None。"""
+    dbs = [Path(p) for p in paths] if paths is not None else _candidate_history_dbs()
+    if not dbs:
         return None
+    idx = {}
+    any_ok = False
+    for fp in dbs:
+        if _read_history_db(fp, idx):
+            any_ok = True
+    return idx if any_ok else None
 
 
 def state_dir_for(workspace, explicit=None):

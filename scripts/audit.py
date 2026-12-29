@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-MD_FILES = [ROOT / "SKILL.md"] + sorted((ROOT / "references").glob("*.md"))
+MD_FILES = [ROOT / "SKILL.md", ROOT / "README.md"] + sorted((ROOT / "references").glob("*.md"))
 SCRIPTS = sorted((ROOT / "scripts").glob("*.py"))
 
 # 发布卫生：不该出现在公开仓库里的东西
@@ -103,22 +103,31 @@ def check_version(fm):
         ok("README 版本一致 (%s)" % ver)
     else:
         warn("README 未标注当前版本")
-    cl = read(ROOT / "references" / "CHANGELOG.md")
+    cl_path = ROOT / "CHANGELOG.md"
+    if not cl_path.is_file():
+        cl_path = ROOT / "references" / "CHANGELOG.md"
+    cl = read(cl_path) if cl_path.is_file() else ""
     m = re.search(r"^## (\d+\.\d+\.\d+)", cl, re.M)
     if m and m.group(1) != ver:
         fail("CHANGELOG 最新条目 %s ≠ SKILL.md %s" % (m.group(1), ver))
     elif m:
         ok("CHANGELOG 最新条目一致 (%s)" % ver)
+    else:
+        fail("未找到 CHANGELOG.md 版本条目")
 
 
 def check_router():
-    router = read(ROOT / "references" / "ROUTER.md")
-    actual = [p.name for p in (ROOT / "references").glob("*.md")] + [p.name for p in SCRIPTS]
-    unlisted = [n for n in actual if n not in router]
+    sk = read(ROOT / "SKILL.md")
+    cmd_path = ROOT / "references" / "commands.md"
+    cmd_doc = read(cmd_path) if cmd_path.is_file() else ""
+    refs = [p.name for p in (ROOT / "references").glob("*.md")]
+    unlisted_refs = [n for n in refs if n not in sk]
+    unlisted_scripts = [p.name for p in SCRIPTS if (p.name not in sk and p.name not in cmd_doc)]
+    unlisted = unlisted_refs + unlisted_scripts
     if unlisted:
-        fail("ROUTER 未登记: %s" % ", ".join(unlisted))
+        fail("SKILL.md / commands.md 路由未登记: %s" % ", ".join(unlisted))
     else:
-        ok("ROUTER 已登记全部 %d 个文件" % len(actual))
+        ok("路由表已登记全部 %d 个参考文档与脚本" % (len(refs) + len(SCRIPTS)))
 
 
 def check_links():
@@ -127,9 +136,13 @@ def check_links():
     for f in MD_FILES:
         for name in re.findall(r"`([A-Za-z0-9_\-]+\.(?:md|py|json))`", read(f)):
             if name not in files:
-                # 运行时生成的配置文件名允许不存在
+                # 运行时生成或外部 Agent/MCP 配置文件名允许不存在于技能仓库内
                 if name in ("config.json", "cn_journal_map.json", "baseline.json",
-                            "current.json", "close-plan.json", "audit.json"):
+                            "current.json", "close-plan.json", "audit.json",
+                            "mcp_config.json", "skills.json", "plugin.json",
+                            "plugins.json", "settings.json", "map.json",
+                            "result.json", "cn.json", "q1.json", "q_dual.json",
+                            "q_epmc.json", "file.ris", "out.md"):
                     continue
                 missing.setdefault(f.name, set()).add(name)
     if missing:

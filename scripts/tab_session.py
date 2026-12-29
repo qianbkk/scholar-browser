@@ -2,14 +2,14 @@
 # -*- coding: utf-8 -*-
 """标签页会话管理：控制前存基线，控制后只关自己开的。
 
-MCP 的标签工具只能在对话里调用，本脚本负责「记账 + 比对」：
-  1. 我拿到 user_open_tabs 的返回后，用 snapshot 存成基线；
-  2. 结束时再存一份当前快照；
-  3. plan 比对两份，输出「关哪些、留哪些」。
+浏览器工具只能在对话里调用，本脚本负责「记账 + 比对」，兼容多后端输出：
+  - WorkBuddy `user_open_tabs` JSON（tab_id / tabId / id）
+  - Chrome DevTools MCP `list_pages` JSON（pageId）或文本行（`1: https://... [selected]`）
+  - BrowserMCP `tab list` / Playwright `browser_tabs` 文本行（`[1] Title (https://...)` 等）
 
 用法：
-  python tab_session.py snapshot --tabs '<MCP 返回的 JSON>' --out <dir>/baseline.json
-  python tab_session.py snapshot --tabs '<MCP 返回的 JSON>' --out <dir>/current.json
+  python tab_session.py snapshot --tabs '<工具返回的 JSON 或文本行>' --out <dir>/baseline.json
+  python tab_session.py snapshot --tabs - --out <dir>/current.json   # 从 stdin 读
   python tab_session.py plan --baseline <dir>/baseline.json --current <dir>/current.json \
       --keep-pattern "webvpn|登录|login" --json-out <dir>/close-plan.json
 
@@ -22,11 +22,42 @@ import re
 import sys
 import time
 
+URL_SCHEME = r"(?:https?://|about:|chrome://|edge://|file://)"
+_RE_MD_TAB = re.compile(
+    r"^\s*[-*]?\s*\[?([A-Za-z0-9_-]+)\]?\s*[:.\-)]?\s*"
+    r"(?:\((?:current|active|selected)\)\s*)?"
+    r"\[([^\]]*)\]\((" + URL_SCHEME + r"[^)\s]+)\)",
+    re.I,
+)
+_RE_URL_FIRST = re.compile(
+    r"^\s*[-*]?\s*\[?([A-Za-z0-9_-]+)\]?\s*(?::|\s+)\s*"
+    r"(" + URL_SCHEME + r"\S+)"
+    r"(?:\s+\[[^\]]+\])?(?:\s+(.*))?$",
+    re.I,
+)
+_RE_TITLE_PARENS = re.compile(
+    r"^\s*[-*]?\s*\[?([A-Za-z0-9_-]+)\]?\s*[:.\-)]?\s*"
+    r"(?:\*+\s*)?(.+?)\s*\((" + URL_SCHEME + r"[^)\s]+)\)\s*(?:\[[^\]]+\])?\s*$",
+    re.I,
+)
+_RE_TITLE_DASH = re.compile(
+    r"^\s*[-*]?\s*\[?([A-Za-z0-9_-]+)\]?\s*[:.\-)]?\s*"
+    r"(.+?)\s+[-|—]\s+(" + URL_SCHEME + r"\S+)(?:\s+\[[^\]]+\])?\s*$",
+    re.I,
+)
+
+
+def _pick_first(d, keys):
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    return None
+
 
 def _norm_tabs(payload):
-    """把 MCP 返回统一成 [{tab_id, title, url}]，兼容几种字段名。"""
+    """把 JSON 返回统一成 [{tab_id, title, url}]，兼容多后端字段名。"""
     if isinstance(payload, dict):
-        for key in ("tabs", "result", "data", "items"):
+        for key in ("tabs", "pages", "result", "data", "items"):
             if isinstance(payload.get(key), list):
                 payload = payload[key]
                 break
@@ -36,13 +67,55 @@ def _norm_tabs(payload):
     for t in payload:
         if not isinstance(t, dict):
             continue
-        tab_id = t.get("tab_id", t.get("tabId", t.get("id")))
-        title = t.get("title", "") or ""
-        url = t.get("url", t.get("link", "")) or ""
+        tab_id = _pick_first(t, ("tab_id", "tabId", "pageId", "page_id", "id", "index"))
+        title = _pick_first(t, ("title", "name")) or ""
+        url = _pick_first(t, ("url", "link", "href")) or ""
         if tab_id is None:
             continue
-        out.append({"tab_id": str(tab_id), "title": title, "url": url})
+        out.append({"tab_id": str(tab_id), "title": str(title), "url": str(url)})
     return out
+
+
+def _parse_text_tabs(raw):
+    """解析非 JSON 的文本行标签清单（chrome-devtools list_pages / browsermcp tab list / Playwright）。"""
+    out = []
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        m = _RE_MD_TAB.match(s)
+        if m:
+            out.append({"tab_id": m.group(1), "title": m.group(2).strip(), "url": m.group(3).strip()})
+            continue
+        m = _RE_URL_FIRST.match(s)
+        if m:
+            out.append({"tab_id": m.group(1), "title": (m.group(3) or "").strip(), "url": m.group(2).strip()})
+            continue
+        m = _RE_TITLE_PARENS.match(s)
+        if m:
+            out.append({"tab_id": m.group(1), "title": m.group(2).strip(), "url": m.group(3).strip()})
+            continue
+        m = _RE_TITLE_DASH.match(s)
+        if m:
+            out.append({"tab_id": m.group(1), "title": m.group(2).strip(), "url": m.group(3).strip()})
+            continue
+    return out
+
+
+def parse_tabs(raw, fmt="auto"):
+    """按 fmt（auto/json/lines）解析标签列表，失败抛出 ValueError。"""
+    text = raw or ""
+    if fmt in ("auto", "json"):
+        try:
+            payload = json.loads(text)
+            return _norm_tabs(payload)
+        except json.JSONDecodeError as e:
+            if fmt == "json":
+                raise ValueError("--tabs 不是合法 JSON：%s" % e)
+    tabs = _parse_text_tabs(text)
+    if not tabs and text.strip():
+        raise ValueError("--tabs 既不是合法 JSON，也未识别出有效标签行")
+    return tabs
 
 
 def cmd_snapshot(args):
@@ -50,11 +123,10 @@ def cmd_snapshot(args):
     if raw == "-":
         raw = sys.stdin.read()
     try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as e:
-        print("ERROR: --tabs 不是合法 JSON：%s" % e, file=sys.stderr)
+        tabs = parse_tabs(raw, fmt=args.format)
+    except ValueError as e:
+        print("ERROR: %s" % e, file=sys.stderr)
         return 2
-    tabs = _norm_tabs(payload)
     data = {"captured_at": time.strftime("%Y-%m-%d %H:%M:%S"), "count": len(tabs), "tabs": tabs}
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
@@ -120,7 +192,9 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("snapshot", help="保存一份标签快照")
-    s.add_argument("--tabs", required=True, help="MCP user_open_tabs 返回的 JSON，或 - 读 stdin")
+    s.add_argument("--tabs", required=True, help="浏览器工具返回的标签列表（JSON 或文本行），或 - 读 stdin")
+    s.add_argument("--format", choices=["auto", "json", "lines"], default="auto",
+                   help="输入格式：auto 自动判别 JSON/文本行（默认），或强制 json/lines")
     s.add_argument("--out", required=True)
     s.set_defaults(func=cmd_snapshot)
 

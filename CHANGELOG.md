@@ -4,6 +4,46 @@
 > **版本语义（2026-11-18 修订）**：**默认只递增末位**（patch）——绝大多数改动、包括措辞、结构精简、触发词调整都走这里，不需要为"改了文档结构"单独开 minor。**minor 只限两种情况**：用户明确要求升级，或发生了通道级大改（新增/删除一条路由通道、下载行为模式变化）。major = 整体重写。
 > 教训：3.5.0 → 3.6.0 只是精简了文档结构就升了 minor，属判断过宽；本条起回落为 3.5.1。
 
+## 3.9.0（2026-12-29）架构深度精简：单一事实源（SSOT）+ 启动上下文瘦身 + 公共网络底座
+
+**起因**：多轮迭代导致起步强制加载达 47.6 KB（`SKILL.md` 15.0 KB + `ROUTER.md` 12.9 KB + `limits.md` 19.7 KB），`references/` 膨胀到 18 文件 / 219.5 KB，同条规则在 7–12 个文件重复出现且夹杂大量 2026-11 排查流水账，同时多个脚本重复实现了网络/代理样板。
+
+| 维度 | 改动 | 实测效果 |
+|---|---|---|
+| 常驻骨架瘦身（`SKILL.md`） | 内嵌精简路由表，取消每次强制先读 `ROUTER.md`；压缩重复说明 | `SKILL.md` 15.0 KB → **10.4 KB**（117 行）；起步必读 **47.6 KB → 15.3 KB（↓ 68%，省 3.1 倍）** |
+| 参考文档收拢（`references/` 18 → 7） | 合并为 7 个单一事实源：`limits.md`、`discovery-and-read.md`、`browser-and-runtime.md`、`platforms-cn.md`、`platforms-global.md`、`commands.md`、`triage.md`；`CHANGELOG.md` 移回仓库根目录 | 消除 7–12 处同规则重复与历史流水账，`references/` **219.5 KB / 2,490 行 → 43.4 KB / 449 行（↓ 80%，缩减 5.1 倍）** |
+| 脚本去重（新增 `scripts/_net.py`） | 抽离公共直连/代理、`norm_doi`、分层配置读取与脱敏诊断模块，由 `oa_fetch.py` / `read_fulltext.py` 共用 | 净删 ~230 行重复网络样板，对外 CLI 参数与退出码 100% 兼容 |
+| 门禁同步（`audit.py` / `cases.yaml`） | 改为校验 `SKILL.md` + `commands.md` 路由登记、根目录 `CHANGELOG.md` 与全量 LF 约束 | `audit.py` 26/26、`run_cases.py` 34/34、`run_flow.py` 30/30 全绿，功能零缩水 |
+
+## 3.8.0（2026-12-29）校园网全文直读、多源双路发现、引文导出与 AGY 探针提效
+
+**起因**：围绕「校园网机构订阅 + 公开 OA 混合场景下让 AI 找、看、下、引全闭环」的真实痛点，吸收开源生态验证过的高价值模式（Elsevier 官方全文 XML API、知网 HTML 在线阅读、Europe PMC、双路排序去重、单次 JS 探针、零依赖 Zotero Connector 推送），同时坚守零强制依赖与合规边界。
+
+| 模块 | 改动 | 说明 |
+|---|---|---|
+| `scripts/read_fulltext.py`（新增） | 新增「全文直读」通道：`read-doi` + `read-pdf` | `read-doi` 按序走 arXiv HTML → Europe PMC JATS XML → **校园网直连 Elsevier Article Retrieval API**（支持 `ELSEVIER_API_KEY` / `config.json`），严格区分完整正文与仅摘要，绕开单篇 PDF 阅读器卡点；`read-pdf` 可选调用 `pymupdf` 抽取目录与按页正文，自动识别 KDH/CAJ 与扫描件 |
+| `scripts/oa_fetch.py` | 多源发现 + 双路排序 + 规范引文导出 | `search` 新增 `--source epmc`（Europe PMC 免费源，并加入 `auto` 三级兜底）与 `--sort recent/dual`（高被引 + 最新双路合并去重并标 `rank_bucket`）；`meta` 扩展 `--format bibtex/gbt7714`；新增 `cite-export` 批量导出 GB/T 7714 / BibTeX；`config` 补充 OpenAlex/Elsevier Key 配置态（脱敏不回显） |
+| `scripts/zotero_push.py`（新增） | 零依赖本地 Zotero Connector 推送 | 纯标准库调 `localhost:23119/connector`，按题名/DOI 内容哈希生成确定性 `sessionID` 实现幂等去重（201/409），支持 `--ping` / `--dry-run`，未开 Zotero 时优雅退 3 |
+| 知网/万方 & AGY 提效（`platforms-cnki.md`、`platforms-cn.md`、`browser-adapters.md`） | 知网 HTML 在线阅读 + AGY 单次 JS 探针 + 挂载日常 Chrome 指引 | 只需 AI 精读或下载仅给 KDH 时，优先走知网「HTML阅读」并存 Markdown 快照；补充 `chrome-devtools` `--browser-url` 挂载日常已登录 Chrome 与单次 `evaluate_script` 阻断前置探针模式 |
+| 行为回归测试 | `tests/run_flow.py` 扩展 | 新增 arXiv HTML / Europe PMC JATS / Elsevier 完整 vs 仅摘要 XML 解析、本地 PDF/KDH/扫描件识别、GB/T 7714 / BibTeX / 双路合并与 `zotero_push --dry-run` 回归 |
+
+**验证**：`audit.py`、`tests/run_cases.py`、`tests/run_flow.py` 全绿；`SKILL.md` 仍严守 15,360 字节上限与纯 LF。
+
+## 3.7.0（2026-12-29）Antigravity (AGY) 适配与跨 Agent 通用化
+
+**起因**：将原先 L3 仅绑死 WorkBuddy `mcp__browser__*`、归集仅查 Edge History、项目根仅认 `.workbuddy` 的实现，拓展为**Antigravity（AGY）原生可用且跨 Agent（WorkBuddy / Claude Code / Codex / Cursor）通用**的技能包，同时保留 100% 既有脚本与契约兼容。
+
+| 模块 | 改动 | 说明 |
+|---|---|---|
+| L3 多后端适配（`browser-adapters.md`、`SKILL.md`、`toolchain.md`） | 新增 L3 自动选型优先级与 7 语义动作全量映射 | AGY 优先 `browsermcp`（接管真实 Chrome 登录态）→ `chrome-devtools` MCP（持久化 Profile，支持 `--no-proxy-server` 机构直连）→ 内置 `browser` 子代理（沙箱零配置兜底），并保留 WorkBuddy【实】与 Playwright 映射；无后端仍按 §10 确定性降级 |
+| `scripts/litadopt.py` | 跨平台、多浏览器下载目录与 `History` 解析 | 组策略新增 Chrome `DownloadDirectory`，`Preferences` 与 `History` 扩展至 Edge / Chrome / Chromium / Brave（含 `Default` 与 `Profile *` 及 macOS/Linux 路径 + XDG `user-dirs.dirs`），修复 Chrome 后端下载全部落入 `manual_drop` 的缺口 |
+| `scripts/tab_session.py` | 多后端标签输出解析（JSON + 文本行） | 新增 `pageId` / `page_id` / `index` 及 `pages` 容器兼容，支持 `--format auto/json/lines` 直接解析 `chrome-devtools` `list_pages`、`browsermcp` `tab list` 与 Playwright `browser_tabs` 文本行 |
+| `scripts/_config.py` | 跨 Agent 项目根边界探测 | `PROJECT_MARKERS` 扩展为 `.git` / `.agents` / `.agent` / `.gemini` / `.claude` / `.codex` / `.workbuddy` |
+| 通用化卫生与文档 | 去除硬编码 `.workbuddy/tmp` 临时路径，清理 `platforms-cnki.md` 残留前缀 | 统一 `<tmp>` 占位（`runtime.md`、`commands.md`、`ROUTER.md`、`selftest.md`、`executor-brief.md`）；`README.md` 补全 AGY / WorkBuddy / Claude Code / Codex 安装与兼容性矩阵；`audit.py` 外部配置白名单补齐 `mcp_config.json` / `skills.json` / `plugin.json` |
+| 行为回归测试 | `tests/cases.yaml` + `tests/run_flow.py` 扩展 | 新增跨 Agent 根探测、`tab_session.py` 多格式解析、`litadopt.py` Chrome History SQLite 读取与多后端契约回归 |
+
+**验证**：`audit.py`、`tests/run_cases.py`、`tests/run_flow.py` 全绿；`SKILL.md` 仍严守 15,360 字节上限与 LF 换行。
+
 ## 3.6.4（2026-11-30）修复 duplicate_md5 分支未写归集台账
 
 **起因**：用户要求把直接另存为文献目录的 10 篇补登记。用临时中转目录走 `scan-new → adopt --keep-sources`，目标目录已有同内容文件 → 全部走 `duplicate_md5` 分支。`adopt` 返回 `adopted=10`，但 `verify` / `report` 里一条都没有——该分支 `continue` 在 `log_op` 之前，只写了 batch JSON，没写 `operations.jsonl`。

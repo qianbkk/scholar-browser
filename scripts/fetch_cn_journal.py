@@ -4,7 +4,7 @@
 用法：
     python fetch_cn_journal.py --csv <文献总清单.csv> --dest <输出目录> [--out result.json] [--force]
 
-关键实测结论（改动前先读 references/platforms-cn-journal.md）：
+关键实测结论（改动前先读 references/platforms-cn.md）：
   * citation_pdf_url 的 meta 值常是文章页本身 → 必须同时解析 href 里的 .pdf
   * curl 不能带自定义 UA、不能加 --compressed（本机代理会打回 502）
   * PDF 地址里 http://host:80//path 要规范化成 https://host/path

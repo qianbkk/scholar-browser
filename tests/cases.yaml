@@ -160,6 +160,12 @@ cases:
     head: "<html>not a pdf</html>"
     expect_valid: false
 
+  # ---------- I. 跨 Agent / AGY 后端契约 ----------
+  - id: I01
+    kind: contract_token
+    desc: SKILL.md 必须声明跨后端适配入口（含 AGY 后端与适配器文档）
+    tokens: ["browsermcp", "chrome-devtools", "browser-and-runtime.md"]
+
   # ---------- F. 触发面（description 语义锚点） ----------
   - id: F01
     kind: description_has
@@ -176,4 +182,4 @@ cases:
   - id: F04
     kind: no_crlf
     desc: 文本文件必须为 LF；Windows 写盘会把 LF 变 CRLF，导致字节数假性膨胀（实测 +179）
-    files: ["SKILL.md", "README.md", "references/CHANGELOG.md", "tests/cases.yaml"]
+    files: ["SKILL.md", "README.md", "CHANGELOG.md", "references/limits.md", "references/discovery-and-read.md", "references/browser-and-runtime.md", "references/platforms-cn.md", "references/platforms-global.md", "references/commands.md", "references/triage.md", "scripts/_config.py", "scripts/_net.py", "scripts/litadopt.py", "scripts/oa_fetch.py", "scripts/read_fulltext.py", "scripts/tab_session.py", "scripts/zotero_push.py", "tests/cases.yaml"]
